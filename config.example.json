@@ -1,0 +1,40 @@
+{
+  "channels": {
+    "guoway": {
+      "enabled": true,
+      "baseUrl": "https://kf.guoway.net",
+      "wsPath": "/ws",
+      "cozeBaseUrl": "https://api.coze.cn",
+      "cozeToken": "pat_xxxxxxxxxxxxxxxxxxxx",
+      "replyTimeoutMs": 45000,
+      "lateReplyGraceMs": 0,
+      "maxConcurrency": 8,
+      "logLevel": "info",
+      "endpoints": {
+        "token": "/api/v1/bot/token",
+        "messages": "/api/v1/bot/messages",
+        "transfer": "/api/v1/bot/sessions/{sessionId}/transfer",
+        "history": "/api/v1/bot/sessions/{sessionId}/messages",
+        "sessions": "/api/v1/bot/sessions",
+        "tenant": "/api/v1/bot/tenant",
+        "knowledge": "/api/v1/bot/knowledge/search",
+        "ping": "/api/v1/bot/ping"
+      },
+      "accounts": {
+        "sales": {
+          "name": "售前",
+          "botId": "bot_sales_xxx",
+          "botSecret": "secret_sales_xxx",
+          "cozeBotId": "7400000000000000001"
+        },
+        "support": {
+          "name": "售后",
+          "botId": "bot_support_xxx",
+          "botSecret": "secret_support_xxx",
+          "cozeBotId": "7400000000000000002",
+          "autoTransferKeywords": ["转人工", "人工客服", "找人工", "人工", "投诉"]
+        }
+      }
+    }
+  }
+}
