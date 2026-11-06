@@ -42,7 +42,23 @@ node src/index.js
 node --test        # 48 个用例，含 SSE 与超时 mock
 ```
 
-配置也可以用环境变量兜底：`GUOWAY_BASE_URL`、`GUOWAY_BOT_ID`、`GUOWAY_BOT_SECRET`、`COZE_API_BASE`、`COZE_API_TOKEN`、`COZE_BOT_ID`、`LOG_LEVEL`。
+配置也可以用环境变量兜底：`GUOWAY_BASE_URL`、`GUOWAY_BOT_ID`、`GUOWAY_BOT_SECRET`、`COZE_API_BASE`、`COZE_API_TOKEN`、`COZE_BOT_ID`、`LOG_LEVEL`、`GUOWAY_HEALTH_PORT`。
+
+## 健康检查（可选）
+
+设置 `healthPort`（如 `8787`）或 `GUOWAY_HEALTH_PORT=8787` 后，进程在 `127.0.0.1:8787` 提供：
+
+```
+GET /healthz  →  { "uptimeSec": 123, "accounts": [ { "id": ..., "status": "connected", "ws": {...}, "pipeline": {...} } ] }
+```
+
+仅供本机监控/反向代理探活，不对外网开放；未配置时不启用。
+
+## 运维约定
+
+- 进程由 pm2 / systemd / nssm 等守护进程拉起：未捕获异常会记录日志后退出（exit 1），由守护进程重启，避免带伤运行
+- 优雅退出（SIGINT/SIGTERM）：断新入站 → 关 WS → 排空在飞任务（最多 10s）→ 会话映射落盘
+- 单会话排队上限 3 条（防洪发时批量到期集中发兜底放大上下游请求）；访客消息超过 4000 字会被截断后再送模型
 
 ## 目录
 
@@ -152,6 +168,9 @@ custom_variables: {
 
 ## 上线前检查
 
+- [ ] `config.json` 含 botSecret / cozeToken，部署后限制文件权限（Linux `chmod 600`，Windows ACL 仅服务账号可读），或改用环境变量注入
+- [ ] 由守护进程（pm2/systemd/nssm）拉起，确认崩溃会自动重启
+- [ ] 如需监控，配置 `GUOWAY_HEALTH_PORT` 并接入探活
 - [ ] Coze 智能体已发布为 **API 服务**，`cozeBotId` 是 Bot ID 不是 App ID
 - [ ] `cozeToken` 用 PAT 还是 OAuth JWT，按账号版本选；PAT 会过期
 - [ ] Coze 账号是**付费版**：免费版 API 累计 500 次额度，用尽即不可调用

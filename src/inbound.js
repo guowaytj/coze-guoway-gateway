@@ -14,6 +14,13 @@ const UNSUPPORTED_NOTICE = '目前只支持文字咨询，图片/文件类消息
 /** 定期清理 lastMsgTs / rounds 里的过期条目，防止内存泄漏 */
 const TRACKED_SESSION_TTL_MS = 30 * 60 * 1000; // 30min 无消息视为会话已结束
 
+/** 访客消息长度上限：防成本失控与注入面扩大 */
+const MAX_INPUT_CHARS = 4000;
+
+/** 单会话排队上限：防洪发时排队任务全部到点后批量发兜底，放大上下游请求 */
+const MAX_QUEUED_PER_SESSION = 3;
+const THROTTLE_NOTICE_MS = 30_000;
+
 /** 兼容多种入站载荷外形，字段缺失时尽量降级而不是抛错 */
 export function normalizeInbound(raw) {
   const d = raw && typeof raw.data === 'object' && raw.data !== null ? raw.data : raw;
@@ -23,8 +30,9 @@ export function normalizeInbound(raw) {
   if (!sessionId) return null;
 
   const visitorId = d.visitor_id ?? d.visitorId ?? d.user_id ?? d.userId ?? '';
+  // 报文缺 msg_id 时退化键带上时间戳，避免同会话后续消息被误判为 duplicate
   const msgId =
-    d.msg_id ?? d.msgId ?? d.message_id ?? d.messageId ?? d.id ?? `${sessionId}:${d.ts ?? d.timestamp ?? ''}`;
+    d.msg_id ?? d.msgId ?? d.message_id ?? d.messageId ?? d.id ?? `${sessionId}:${d.ts ?? d.timestamp ?? Date.now()}`;
 
   const contentType = String(d.content_type ?? d.contentType ?? d.msg_type ?? d.msgType ?? 'text').toLowerCase();
 
@@ -98,6 +106,9 @@ export class InboundPipeline {
     this.dedupe = new Dedupe();
     this.rounds = new Map();
     this.lastMsgTs = new Map();
+    this.queued = new Map(); // 会话级排队计数（洪发限流）
+    this.throttleNoticeAt = new Map();
+    this.stopping = false;
     this.tenant = { value: {}, at: 0 };
     this.tenantPromise = null; // PERF-3: 并发 getTenant 合并
     this.knowledgeDisabledUntil = 0;
@@ -113,6 +124,7 @@ export class InboundPipeline {
       filtered: 0,
       unsupported: 0,
       greeting: 0,
+      throttled: 0,
     };
 
     // BUG-1: 定期清理 lastMsgTs / rounds，防止内存泄漏
@@ -126,11 +138,17 @@ export class InboundPipeline {
       if (at < cutoff) {
         this.lastMsgTs.delete(sid);
         this.rounds.delete(sid);
+        this.throttleNoticeAt.delete(sid);
       }
     }
   }
 
+  beginStop() {
+    this.stopping = true;
+  }
+
   destroy() {
+    this.stopping = true;
     if (this.trackedCleanupTimer) {
       clearInterval(this.trackedCleanupTimer);
       this.trackedCleanupTimer = null;
@@ -166,6 +184,10 @@ export class InboundPipeline {
   }
 
   async handle(raw) {
+    if (this.stopping) {
+      this.stats.filtered += 1;
+      return { skipped: 'stopping' };
+    }
     const msg = normalizeInbound(raw);
     if (!msg) {
       this.stats.filtered += 1;
@@ -191,7 +213,12 @@ export class InboundPipeline {
       return { skipped: 'dmPolicy' };
     }
 
-    const text = msg.text.trim();
+    const rawText = msg.text.trim();
+    let text = rawText;
+    if (text.length > MAX_INPUT_CHARS) {
+      this.logger.debug(`访客消息过长（${text.length} 字），截断至 ${MAX_INPUT_CHARS} 字`);
+      text = [...text].slice(0, MAX_INPUT_CHARS).join('');
+    }
     const isText = msg.contentType === 'text' || msg.contentType === 'txt';
     if (!isText) return this.handleUnsupported(msg);
 
@@ -200,7 +227,13 @@ export class InboundPipeline {
 
     if (this.cfg.greetingFastReply && isGreeting(text)) {
       const tenant = await this.getTenant();
-      await this.send(msg.sessionId, buildGreetingReply(tenant), msg.msgId);
+      try {
+        await this.send(msg.sessionId, buildGreetingReply(tenant), msg.msgId);
+      } catch (err) {
+        this.stats.failed += 1;
+        this.logger.warn(`问候回复发送失败：${err?.message ?? err}`);
+        return { handled: 'greeting', sendFailed: true };
+      }
       this.stats.greeting += 1;
       this.stats.replied += 1;
       return { handled: 'greeting' };
@@ -211,17 +244,41 @@ export class InboundPipeline {
       if (verdict.blocked) {
         this.stats.blocked += 1;
         this.logger.warn(`访客消息命中命令/注入拦截 session=${maskId(msg.sessionId)} ${verdict.reason}`);
-        await this.send(msg.sessionId, this.cfg.commandBlockReply, msg.msgId);
-        this.stats.replied += 1;
+        try {
+          await this.send(msg.sessionId, this.cfg.commandBlockReply, msg.msgId);
+          this.stats.replied += 1;
+        } catch (err) {
+          this.stats.failed += 1;
+          this.logger.warn(`拦截回复发送失败：${err?.message ?? err}`);
+        }
         return { handled: 'blocked' };
       }
     }
 
     const deadline = Date.now() + WINDOW_MS;
     const queuedAt = Date.now();
-    this.queue
-      .run(msg.sessionId, () => this.dispatch(msg, text, deadline, queuedAt))
-      .catch((err) => this.logger.error(`dispatch 异常：${err?.message ?? err}`));
+
+    // 洪发限流：同会话排队超上限时不再入队，避免批量到期后集中发兜底放大上下游请求
+    const pending = this.queued.get(msg.sessionId) ?? 0;
+    if (pending >= MAX_QUEUED_PER_SESSION) {
+      this.stats.throttled += 1;
+      const lastNotice = this.throttleNoticeAt.get(msg.sessionId) ?? 0;
+      if (Date.now() - lastNotice > THROTTLE_NOTICE_MS) {
+        this.throttleNoticeAt.set(msg.sessionId, Date.now());
+        await this.send(msg.sessionId, '您的问题正在处理中，请稍候～', `${msg.msgId}-th`).catch(() => {});
+      }
+      return { skipped: 'throttled' };
+    }
+
+    this.queued.set(msg.sessionId, pending + 1);
+    const task = this.queue
+      .run(msg.sessionId, () => this.dispatch(msg, text, deadline, queuedAt));
+    task.catch((err) => this.logger.error(`dispatch 异常：${err?.message ?? err}`));
+    task.finally(() => {
+      const n = (this.queued.get(msg.sessionId) ?? 1) - 1;
+      if (n > 0) this.queued.set(msg.sessionId, n);
+      else this.queued.delete(msg.sessionId);
+    });
 
     return { queued: true };
   }
@@ -238,12 +295,18 @@ export class InboundPipeline {
     const round = (this.rounds.get(msg.sessionId) ?? 0) + 1;
     this.rounds.set(msg.sessionId, round);
 
-    const tenant = await this.getTenant();
-    const knowledge = await this.searchKnowledge(text);
+    // tenant 与知识库检索无依赖，并行以压缩前置耗时
+    const [tenant, knowledge] = await Promise.all([this.getTenant(), this.searchKnowledge(text)]);
 
     const conversationId = this.sessionMap.get(msg.sessionId);
     const userId = `guoway_${shortHash(msg.sessionId, 24)}`;
     const timeoutMs = Math.max(1000, Math.min(this.cfg.replyTimeoutMs, deadline - Date.now() - 1000));
+    // BUG-7: Coze 请求预算收敛到「窗口 + 迟到宽限」内：
+    // 超时后不再让请求在后台继续烧额度，也不会让同会话下一条消息撞 4016（会话已有进行中对话）
+    const requestBudget = Math.max(
+      1000,
+      Math.min(this.cfg.cozeRequestTimeoutMs, timeoutMs + this.cfg.lateReplyGraceMs, deadline - Date.now() - 500),
+    );
 
     const variables = {
       tenant_name: tenant.tenantName || '',
@@ -259,7 +322,7 @@ export class InboundPipeline {
         conversationId,
         text: wrapForAgent(text),
         variables,
-        timeoutMs: this.cfg.cozeRequestTimeoutMs,
+        timeoutMs: requestBudget,
       })
       .then((res) => {
         if (res.conversationId) this.sessionMap.set(msg.sessionId, res.conversationId);
@@ -290,9 +353,14 @@ export class InboundPipeline {
       return;
     }
 
-    await this.send(msg.sessionId, finalText, msg.msgId);
-    this.stats.replied += 1;
-    this.logger.info(`已回复访客 session=${maskId(msg.sessionId)} 长度=${finalText.length}`);
+    try {
+      await this.send(msg.sessionId, finalText, msg.msgId);
+      this.stats.replied += 1;
+      this.logger.info(`已回复访客 session=${maskId(msg.sessionId)} 长度=${finalText.length}`);
+    } catch (err) {
+      this.stats.failed += 1;
+      this.logger.error(`回复发送失败 session=${maskId(msg.sessionId)}：${err?.message ?? err}`);
+    }
   }
 
   composeReply(text, knowledge) {
@@ -368,7 +436,10 @@ export class InboundPipeline {
 
   async handleUnsupported(msg) {
     this.stats.unsupported += 1;
-    await this.send(msg.sessionId, UNSUPPORTED_NOTICE, `${msg.msgId}-nt`);
+    // 提示发送失败不阻断转人工
+    await this.send(msg.sessionId, UNSUPPORTED_NOTICE, `${msg.msgId}-nt`).catch((err) =>
+      this.logger.warn(`非文本提示发送失败：${err?.message ?? err}`),
+    );
     if (this.cfg.transferOnUnsupported) await this.transfer(msg, 'unsupported');
     return { handled: 'unsupported' };
   }
@@ -381,7 +452,9 @@ export class InboundPipeline {
       return { handled: 'transfer' };
     } catch (err) {
       this.logger.warn(`转人工失败：${err?.message ?? err}`);
-      await this.send(msg.sessionId, this.cfg.fallbackReply, `${msg.msgId}-tr`);
+      await this.send(msg.sessionId, this.cfg.fallbackReply, `${msg.msgId}-tr`).catch((e) =>
+        this.logger.error(`转人工失败后的兜底发送也失败：${e?.message ?? e}`),
+      );
       return { handled: 'transfer-failed' };
     }
   }
@@ -398,21 +471,23 @@ export class InboundPipeline {
 
   async send(sessionId, text, clientMsgId) {
     const parts = chunkText(text, 2000);
-    let failedChunks = 0;
+    let sentChunks = 0;
+    let lastErr = null;
     for (let i = 0; i < parts.length; i += 1) {
       const key = i === 0 ? clientMsgId : `${clientMsgId}-${i}`;
       try {
         await this.api.sendMessage({ sessionId, content: parts[i], clientMsgId: key });
+        sentChunks += 1;
       } catch (err) {
-        failedChunks += 1;
+        lastErr = err;
         this.logger.error(`分块发送失败 chunk=${i}/${parts.length} session=${maskId(sessionId)} err=${err?.message ?? err}`);
         // 后续分块不再尝试，避免产生更混乱的部分消息
         break;
       }
     }
-    if (failedChunks > 0 && failedChunks === parts.length) {
-      // 全部失败，让调用方感知
-      throw new Error(`消息全部 ${parts.length} 个分块发送失败`);
+    if (sentChunks < parts.length) {
+      // 任何分块失败（含部分成功）都抛出，让调用方能感知消息不完整
+      throw new Error(`消息发送不完整（成功 ${sentChunks}/${parts.length} 分块）：${lastErr?.message ?? lastErr}`);
     }
   }
 }

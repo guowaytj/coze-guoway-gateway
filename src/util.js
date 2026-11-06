@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 
@@ -9,13 +9,14 @@ export function backoffDelay(attempt, { baseMs = 1000, maxMs = 30000, jitter = 0
   return Math.max(baseMs, Math.round(raw + delta));
 }
 
-/** 长文本按字符切块（默认 2000） */
+/** 长文本按码点切块（默认 2000），不拆断 UTF-16 代理对（Emoji/生僻字） */
 export function chunkText(text, size = 2000) {
   const s = String(text ?? '');
   if (!s) return [];
   if (s.length <= size) return [s];
+  const chars = [...s]; // 按码点展开，避免 slice 拆断代理对
   const out = [];
-  for (let i = 0; i < s.length; i += size) out.push(s.slice(i, i + size));
+  for (let i = 0; i < chars.length; i += size) out.push(chars.slice(i, i + size).join(''));
   return out;
 }
 
@@ -30,8 +31,6 @@ export function maskId(id) {
   if (s.length <= 6) return '***';
   return `${s.slice(0, 3)}***${s.slice(-3)}`;
 }
-
-export const uuidv7 = () => randomUUID();
 
 /**
  * 与 promise 竞速的超时封装。超时返回 { timedOut: true }，不取消原 promise。

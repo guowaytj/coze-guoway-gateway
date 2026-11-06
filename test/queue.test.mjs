@@ -56,6 +56,16 @@ test('chunkText 按 2000 字切块且不丢内容', () => {
   assert.deepEqual(chunkText(''), []);
 });
 
+test('chunkText 不拆断 UTF-16 代理对（Emoji/生僻字）', () => {
+  const text = 'A'.repeat(1999) + '😀😀尾部文本';
+  const parts = chunkText(text, 2000);
+  assert.equal(parts.join(''), text);
+  for (const p of parts) {
+    assert.equal(/[\uD800-\uDBFF]$/.test(p), false, '块末尾不应是孤立高代理');
+    assert.equal(/^[\uDC00-\uDFFF]/.test(p), false, '块首不应是孤立低代理');
+  }
+});
+
 test('backoffDelay 落在 1s..30s 区间', () => {
   for (let attempt = 1; attempt <= 10; attempt += 1) {
     const d = backoffDelay(attempt);
@@ -74,4 +84,17 @@ test('脱敏与哈希稳定', () => {
   assert.equal(maskId('session_abcdefg'), 'ses***efg');
   assert.equal(shortHash('s1'), shortHash('s1'));
   assert.equal(shortHash('s1').length, 16);
+});
+
+test('drain 等待在飞任务完成后拒绝新任务', async () => {
+  const queue = new SessionQueue({ maxConcurrency: 2 });
+  let done = false;
+  const p = queue.run('s1', async () => {
+    await sleep(50);
+    done = true;
+  });
+  await queue.drain(1000);
+  assert.equal(done, true);
+  await p;
+  await assert.rejects(queue.run('s2', async () => 'x'), /已关闭/);
 });

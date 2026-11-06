@@ -200,3 +200,41 @@ test('空回复抛 EMPTY', async () => {
     },
   );
 });
+
+test('CRLF 分帧的 SSE 流可正常解析', async () => {
+  await withServer(
+    (req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('event: conversation.message.delta\r\ndata: {"conversation_id":"conv_crlf","type":"answer","content":"CRLF"}\r\n\r\n');
+        res.write('event: conversation.message.completed\r\ndata: {"conversation_id":"conv_crlf","type":"answer","content":"CRLF 分帧正常"}\r\n\r\n');
+        res.write('event: done\r\ndata: {}\r\n\r\n');
+        res.end();
+      });
+    },
+    async (baseUrl) => {
+      const res = await client(baseUrl).reply({ userId: 'u', text: 'hi' });
+      assert.equal(res.text, 'CRLF 分帧正常');
+      assert.equal(res.conversationId, 'conv_crlf');
+    },
+  );
+});
+
+test('错误响应体挂死时按超时中止，不永久悬挂', async () => {
+  await withServer(
+    (req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        // 故意不 end：读 body 会挂住，应由超时 abort  terminate
+      });
+    },
+    async (baseUrl) => {
+      const c = client(baseUrl, { requestTimeoutMs: 400 });
+      await assert.rejects(c.reply({ userId: 'u', text: 'hi', timeoutMs: 400 }), (err) =>
+        err.code === CozeErrorCode.NETWORK || err.code === CozeErrorCode.TIMEOUT,
+      );
+    },
+  );
+});

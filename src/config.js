@@ -4,7 +4,7 @@ export const DEFAULTS = {
   enabled: true,
   name: 'Guoway IM',
   baseUrl: 'https://kf.guoway.net',
-  wsPath: '/api/v1/bot/ws',
+  wsPath: '/ws', // 与探测核对结果一致：仅 /ws 响应 upgrade（见 README）
   dmPolicy: 'open',
   allowFrom: [],
   autoTransferKeywords: ['转人工', '人工客服', '找人工', '人工'],
@@ -25,6 +25,7 @@ export const DEFAULTS = {
   tenantCacheMs: 10 * 60 * 1000,
   minBudgetMs: 3000,
   logLevel: 'info',
+  healthPort: 0, // 0 = 不启用健康检查 HTTP 端点
   cozeBaseUrl: 'https://api.coze.cn',
   cozeToken: '',
   cozeRequestTimeoutMs: 120000,
@@ -79,6 +80,7 @@ function envOverrides(env = process.env) {
   if (env.COZE_API_TOKEN) out.cozeToken = env.COZE_API_TOKEN;
   if (env.COZE_BOT_ID) out.cozeBotId = env.COZE_BOT_ID;
   if (env.LOG_LEVEL) out.logLevel = env.LOG_LEVEL;
+  if (env.GUOWAY_HEALTH_PORT) out.healthPort = Number(env.GUOWAY_HEALTH_PORT);
   return out;
 }
 
@@ -87,6 +89,9 @@ function clampNumbers(cfg) {
     const n = Number(cfg[key]);
     cfg[key] = Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : DEFAULTS[key];
   }
+  // healthPort：0（禁用）或合法端口
+  const hp = Number(cfg.healthPort);
+  cfg.healthPort = Number.isFinite(hp) && hp >= 0 && hp <= 65535 ? Math.trunc(hp) : 0;
   // 迟到宽限永远不能把回复推出服务端 60s 窗口
   const graceCap = Math.max(0, 59000 - cfg.replyTimeoutMs);
   const grace = Number(cfg.lateReplyGraceMs);

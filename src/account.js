@@ -68,7 +68,10 @@ export class Account {
   }
 
   async stop() {
+    // 先断新入站，再关通道，最后排空在飞任务，避免退出时留下半发消息
+    this.pipeline.beginStop();
     await this.ws.stop();
+    await this.queue.drain(10_000);
     await this.sessionMap.flush();
     this.pipeline.destroy();
     this.logger.info('已停止');

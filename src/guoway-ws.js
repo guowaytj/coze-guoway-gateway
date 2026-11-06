@@ -50,7 +50,9 @@ export class GuowayWs extends EventEmitter {
   }
 
   async start() {
-    if (this.ws || this.stopped) return;
+    // reconnecting 等待中（ws=null、定时器在等）时不得直接 connect，否则与定时器重连形成双连接，
+    // 可能触发服务端互踢并误判为多实例占用；熔断（blocked）后也不允许绕过重启
+    if (this.ws || this.stopped || this.reconnectTimer || this.status === 'blocked') return;
     this.stopped = false;
     await this.connect();
   }

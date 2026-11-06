@@ -1,3 +1,5 @@
+import { sleep } from './util.js';
+
 /**
  * 会话级串行 + 全局并发上限。
  * - 同一 sessionId 的任务严格按顺序执行（Coze 一个会话只允许一个进行中的对话）
@@ -10,6 +12,7 @@ export class SessionQueue {
     this.active = 0;
     this.waiters = [];
     this.chains = new Map();
+    this.stopped = false;
     this.stats = { started: 0, completed: 0, failed: 0, peakActive: 0 };
   }
 
@@ -40,6 +43,7 @@ export class SessionQueue {
    * @param {() => Promise<any>} task
    */
   run(sessionId, task) {
+    if (this.stopped) return Promise.reject(new Error('队列已关闭，不再接受新任务'));
     const prev = this.chains.get(sessionId) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
@@ -67,6 +71,18 @@ export class SessionQueue {
       });
 
     return next;
+  }
+
+  /** 优雅退出：停止接新任务，等待已在飞/排队中的任务排空 */
+  async drain(timeoutMs = 10000) {
+    this.stopped = true;
+    const start = Date.now();
+    while ((this.active > 0 || this.chains.size > 0) && Date.now() - start < timeoutMs) {
+      await sleep(50);
+    }
+    if (this.active > 0 || this.chains.size > 0) {
+      this.logger?.warn(`排空超时（${timeoutMs}ms），仍有 ${this.active} 个在飞任务未完成`);
+    }
   }
 
   snapshot() {

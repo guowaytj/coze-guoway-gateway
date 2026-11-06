@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { Account } from './account.js';
@@ -37,6 +38,27 @@ async function main() {
 
   await Promise.all(accounts.map((a) => a.start()));
 
+  // 可选健康检查端点：GET /healthz 返回各账号状态快照，供负载均衡/监控探活
+  let healthServer = null;
+  if (cfg.global.healthPort > 0) {
+    healthServer = createServer((req, res) => {
+      if (req.method === 'GET' && req.url.split('?')[0] === '/healthz') {
+        const snapshot = {
+          uptimeSec: Math.round(process.uptime()),
+          accounts: accounts.map((a) => a.snapshot()),
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(snapshot));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('not found');
+    });
+    healthServer.on('error', (err) => logger.error(`健康检查端口 ${cfg.global.healthPort} 启动失败：${err.message}`));
+    healthServer.listen(cfg.global.healthPort, '127.0.0.1');
+    logger.info(`健康检查端点已启用：http://127.0.0.1:${cfg.global.healthPort}/healthz`);
+  }
+
   const statusTimer = setInterval(() => {
     for (const account of accounts) {
       logger.info(`状态 ${JSON.stringify(account.snapshot())}`);
@@ -50,6 +72,7 @@ async function main() {
     shuttingDown = true;
     logger.info(`收到 ${signal}，开始优雅退出`);
     clearInterval(statusTimer);
+    if (healthServer) healthServer.close();
     await Promise.allSettled(accounts.map((a) => a.stop()));
     process.exit(0);
   };
@@ -57,7 +80,11 @@ async function main() {
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('unhandledRejection', (reason) => logger.error(`未处理的 Promise 拒绝：${reason}`));
-  process.on('uncaughtException', (err) => logger.error(`未捕获异常：${err?.stack ?? err}`));
+  // 未捕获异常意味着进程状态可能已不一致：记录后退出，由 pm2/systemd 等守护进程重启
+  process.on('uncaughtException', (err) => {
+    logger.error(`未捕获异常，进程退出：${err?.stack ?? err}`);
+    process.exit(1);
+  });
 }
 
 main().catch((err) => {

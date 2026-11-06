@@ -18,6 +18,7 @@ export class SessionMap {
     this.logger = logger;
     this.map = new Map();
     this.persistTimer = null;
+    this.persistChain = Promise.resolve(); // 串行化落盘，避免并发写同一 tmp 文件
     if (storePath) this.load();
   }
 
@@ -65,15 +66,19 @@ export class SessionMap {
 
   async persist() {
     if (!this.storePath) return;
-    try {
-      mkdirSync(dirname(this.storePath), { recursive: true });
-      const payload = { savedAt: Date.now(), entries: [...this.map.entries()] };
-      const tmp = `${this.storePath}.tmp`;
-      await writeFileAsync(tmp, JSON.stringify(payload));
-      await renameAsync(tmp, this.storePath);
-    } catch (err) {
-      this.logger?.warn(`会话映射落盘失败：${err.message}`);
-    }
+    // 所有写盘请求排队串行执行，flush 能等到自己之前的全部写入完成
+    this.persistChain = this.persistChain
+      .then(() => this.persistNow())
+      .catch((err) => this.logger?.warn(`会话映射落盘失败：${err.message}`));
+    return this.persistChain;
+  }
+
+  async persistNow() {
+    mkdirSync(dirname(this.storePath), { recursive: true });
+    const payload = { savedAt: Date.now(), entries: [...this.map.entries()] };
+    const tmp = `${this.storePath}.tmp`;
+    await writeFileAsync(tmp, JSON.stringify(payload));
+    await renameAsync(tmp, this.storePath);
   }
 
   load() {

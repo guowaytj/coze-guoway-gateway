@@ -206,3 +206,85 @@ test('长文本分块发送且幂等键唯一', async () => {
   const keys = api.sent.map((s) => s.clientMsgId);
   assert.deepEqual(keys, ['m11', 'm11-1', 'm11-2']);
 });
+
+test('Coze 请求预算收敛在 60s 窗口内，不再用完整 cozeRequestTimeoutMs', async () => {
+  const api = makeApi();
+  let received;
+  const { pipeline } = build({
+    api,
+    coze: makeCoze(async (args) => {
+      received = args;
+      return { text: 'ok', conversationId: 'c' };
+    }),
+  });
+  await pipeline.handle(msg({ msg_id: 'b1', session_id: 's1', content: '怎么退货' }));
+  assert.ok(await waitFor(() => api.sent.length === 1));
+  assert.ok(received.timeoutMs <= 59000, `预算 ${received.timeoutMs} 应 ≤ 59000`);
+  assert.equal(received.timeoutMs, Math.min(
+    makeCfg().cozeRequestTimeoutMs,
+    makeCfg().replyTimeoutMs + makeCfg().lateReplyGraceMs,
+  ), '预算应为 min(cozeTimeout, 回复超时+迟到宽限)');
+});
+
+test('分块发送部分失败时计入 failed，不谎报已回复', async () => {
+  const api = makeApi();
+  let n = 0;
+  api.sendMessage = async (args) => {
+    n += 1;
+    if (n === 2) throw new Error('network down');
+    api.sent.push(args);
+  };
+  const { pipeline } = build({
+    api,
+    coze: makeCoze(async () => ({ text: 'x'.repeat(4300), conversationId: 'c' })),
+  });
+  await pipeline.handle(msg({ msg_id: 'p1', session_id: 's1', content: '长回复' }));
+  assert.ok(await waitFor(() => pipeline.stats.failed === 1));
+  assert.equal(pipeline.stats.replied, 0);
+});
+
+test('同会话洪发时被限流，不再无限排队', async () => {
+  const api = makeApi();
+  let resolveLate;
+  const late = new Promise((r) => { resolveLate = r; });
+  const { pipeline } = build({
+    api,
+    coze: makeCoze(() => late.then(() => ({ text: 'ok', conversationId: 'c' }))),
+  });
+  const r1 = await pipeline.handle(msg({ msg_id: 'f1', session_id: 's1', content: '问题一' }));
+  const r2 = await pipeline.handle(msg({ msg_id: 'f2', session_id: 's1', content: '问题二' }));
+  const r3 = await pipeline.handle(msg({ msg_id: 'f3', session_id: 's1', content: '问题三' }));
+  const r4 = await pipeline.handle(msg({ msg_id: 'f4', session_id: 's1', content: '问题四' }));
+  assert.equal(r1.queued, true);
+  assert.equal(r2.queued, true);
+  assert.equal(r3.queued, true);
+  assert.equal(r4.skipped, 'throttled');
+  assert.equal(pipeline.stats.throttled, 1);
+  assert.ok(await waitFor(() => api.sent.some((s) => /正在处理中/.test(s.content))));
+  resolveLate({ text: 'ok', conversationId: 'c' });
+  await waitFor(() => pipeline.queued.size === 0, 2000);
+});
+
+test('超长访客消息被截断后才送模型', async () => {
+  const api = makeApi();
+  let received;
+  const { pipeline } = build({
+    api,
+    coze: makeCoze(async (args) => {
+      received = args;
+      return { text: 'ok', conversationId: 'c' };
+    }),
+  });
+  await pipeline.handle(msg({ msg_id: 'L1', session_id: 's1', content: '啊'.repeat(5000) }));
+  assert.ok(await waitFor(() => api.sent.length === 1));
+  assert.ok(received.text.length < 4200, `包裹后长度 ${received.text.length} 应接近 4000+固定前缀`);
+});
+
+test('beginStop 后新消息直接丢弃', async () => {
+  const api = makeApi();
+  const { pipeline } = build({ api });
+  pipeline.beginStop();
+  const result = await pipeline.handle(msg({ msg_id: 'st1', session_id: 's1', content: '在吗' }));
+  assert.equal(result.skipped, 'stopping');
+  assert.equal(api.sent.length, 0);
+});

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -42,6 +42,20 @@ test('落盘后可恢复', async () => {
 
     const restored = new SessionMap({ storePath: path });
     assert.equal(restored.get('s1'), 'conv_1');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('并发 persist/flush 串行化，文件始终是可解析 JSON', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'guoway-session-'));
+  const path = join(dir, 'sessions.json');
+  try {
+    const map = new SessionMap({ storePath: path });
+    for (let i = 0; i < 50; i += 1) map.set(`s${i}`, `conv_${i}`);
+    await Promise.all([map.persist(), map.flush(), map.persist(), map.flush()]);
+    const payload = JSON.parse(readFileSync(path, 'utf8'));
+    assert.equal(payload.entries.length, 50);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

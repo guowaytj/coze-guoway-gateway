@@ -64,7 +64,7 @@ function mapHttpError(status, bodyText) {
 function parseSseBlock(block) {
   let event = 'message';
   const dataLines = [];
-  for (const line of block.split('\n')) {
+  for (const line of block.split(/\r?\n/)) {
     if (line.startsWith('event:')) event = line.slice(6).trim();
     else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
   }
@@ -151,8 +151,9 @@ export class CozeClient {
     }
 
     if (!res.ok) {
-      clearTimeout(timer);
+      // 读错误体时保持 timer 生效：服务端挂死时由超时 abort 终止读取，避免永久悬挂
       const bodyText = await res.text().catch(() => '');
+      clearTimeout(timer);
       const error = mapHttpError(res.status, bodyText);
       if (error.code === CozeErrorCode.CONVERSATION_BUSY) this.stats.busy += 1;
       this.stats.failed += 1;
@@ -205,16 +206,18 @@ export class CozeClient {
 
     const decoder = new TextDecoder();
     let buffer = '';
+    // SSE 规范允许 LF/CR/CRLF 任意行结束符，块分隔按兼容模式匹配
+    const SEP = /\r?\n\r?\n/;
     try {
       const reader = res.body.getReader();
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buffer.indexOf('\n\n')) >= 0) {
-          const block = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 2);
+        let m;
+        while ((m = SEP.exec(buffer)) !== null) {
+          const block = buffer.slice(0, m.index);
+          buffer = buffer.slice(m.index + m[0].length);
           if (block.trim()) consume(block);
         }
       }

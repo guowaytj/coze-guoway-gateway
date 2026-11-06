@@ -126,3 +126,17 @@ test('知识库检索命中解析', async () => {
   const res = await api(fn).searchKnowledge('怎么退货');
   assert.deepEqual(res, { hit: true, answer: '7 天无理由', keyword: '退货' });
 });
+
+test('并发 getToken(true) 强制刷新合并为一次请求', async () => {
+  let tokenCalls = 0;
+  const { fn } = mockFetch({
+    'POST /api/v1/bot/token': () => {
+      tokenCalls += 1;
+      return { body: { code: 0, data: { access_token: `tk_${tokenCalls}`, expires_in: 7200 } } };
+    },
+  });
+  const a = api(fn);
+  const [t1, t2] = await Promise.all([a.getToken(true), a.getToken(true)]);
+  assert.equal(tokenCalls, 1, `期望只请求一次 token，实际 ${tokenCalls} 次`);
+  assert.equal(t1, t2);
+});

@@ -19,6 +19,15 @@ export class GuowayError extends Error {
   }
 }
 
+/** 读取并丢弃未消费的响应体，undici 下不消费 body 会占用连接直到 GC */
+async function discardBody(res) {
+  try {
+    await res.text();
+  } catch {
+    /* 忽略读取失败 */
+  }
+}
+
 /** 把 /sessions/{sessionId}/messages 这类模板填成真实路径 */
 function fillPath(template, sessionId) {
   const tpl = String(template ?? '');
@@ -64,10 +73,14 @@ export class GuowayApi {
   async getToken(force = false) {
     if (!force && this.token && Date.now() < this.tokenExpiresAt - 60_000) return this.token;
 
-    // BUG-2: 并发刷新合并，避免多请求同时刷新
-    if (this.tokenPromise && !force) return this.tokenPromise;
+    // BUG-2: 并发刷新合并；force 时先等已在飞的刷新完成，避免多路 401 同时重复取 token
+    if (this.tokenPromise) {
+      if (!force) return this.tokenPromise;
+      await this.tokenPromise.catch(() => {});
+      if (this.token && Date.now() < this.tokenExpiresAt - 60_000) return this.token;
+    }
 
-    this.tokenPromise = (async () => {
+    const p = (async () => {
       const body = await this.request('POST', this.endpoints.token, {
         auth: false,
         body: { bot_id: this.botId, bot_secret: this.botSecret },
@@ -83,10 +96,12 @@ export class GuowayApi {
       return token;
     })();
 
+    this.tokenPromise = p;
     try {
-      return await this.tokenPromise;
+      return await p;
     } finally {
-      this.tokenPromise = null;
+      // 只清理自己创建的那次，不覆盖后继刷新
+      if (this.tokenPromise === p) this.tokenPromise = null;
     }
   }
 
@@ -122,16 +137,19 @@ export class GuowayApi {
     }
 
     if (res.status === 401 && auth && retryAuth) {
+      await discardBody(res); // 不丢弃旧 body 会泄漏连接
       this.invalidateToken();
       await this.getToken(true);
       return this.request(method, path, { body, query, auth, timeoutMs, retryAuth: false });
     }
     if (res.status === 409) {
+      await discardBody(res);
       throw new GuowayError(GuowayErrorCode.SESSION_CLOSED, `${method} ${path} 409：会话已转人工或已关闭`, {
         status: 409,
       });
     }
     if (res.status === 429) {
+      await discardBody(res);
       throw new GuowayError(GuowayErrorCode.RATE_LIMIT, `${method} ${path} 429：限流`, { status: 429 });
     }
     if (!res.ok) {
