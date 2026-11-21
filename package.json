@@ -1,6 +1,6 @@
 {
   "name": "guoway-coze-gateway",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "果唯云客服 → Coze 智能体 常驻网关（1 果唯云 Bot ↔ 1 Coze Bot）",

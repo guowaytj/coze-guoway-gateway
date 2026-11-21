@@ -21,6 +21,10 @@ const MAX_INPUT_CHARS = 4000;
 const MAX_QUEUED_PER_SESSION = 3;
 const THROTTLE_NOTICE_MS = 30_000;
 
+/** 会话静默：坐席接入 / 会话关闭后 Bot 不再回复；TTL 到期自动解除，避免事件丢失导致永久失联 */
+const MUTED_TTL_MS = 30 * 60 * 1000;
+const MAX_MUTED_SESSIONS = 1000;
+
 /** 兼容多种入站载荷外形，字段缺失时尽量降级而不是抛错 */
 export function normalizeInbound(raw) {
   const d = raw && typeof raw.data === 'object' && raw.data !== null ? raw.data : raw;
@@ -104,6 +108,7 @@ export class InboundPipeline {
     this.logger = logger;
 
     this.dedupe = new Dedupe();
+    this.muted = new Map(); // sessionId -> { reason, expireAt }
     this.rounds = new Map();
     this.lastMsgTs = new Map();
     this.queued = new Map(); // 会话级排队计数（洪发限流）
@@ -125,6 +130,8 @@ export class InboundPipeline {
       unsupported: 0,
       greeting: 0,
       throttled: 0,
+      sessionEvents: 0,
+      muted: 0,
     };
 
     // BUG-1: 定期清理 lastMsgTs / rounds，防止内存泄漏
@@ -141,6 +148,10 @@ export class InboundPipeline {
         this.throttleNoticeAt.delete(sid);
       }
     }
+    const now = Date.now();
+    for (const [sid, entry] of this.muted) {
+      if (entry.expireAt <= now) this.muted.delete(sid);
+    }
   }
 
   beginStop() {
@@ -149,6 +160,7 @@ export class InboundPipeline {
 
   destroy() {
     this.stopping = true;
+    this.muted.clear();
     if (this.trackedCleanupTimer) {
       clearInterval(this.trackedCleanupTimer);
       this.trackedCleanupTimer = null;
@@ -160,10 +172,54 @@ export class InboundPipeline {
       ...this.stats,
       knowledgeDisabled: Date.now() < this.knowledgeDisabledUntil,
       sessionsTracked: this.sessionMap.size,
+      mutedSessions: this.muted.size,
       queue: this.queue.snapshot(),
       coze: this.coze.stats,
       api: this.api.stats,
     };
+  }
+
+  mute(sessionId, reason) {
+    const key = String(sessionId ?? '');
+    if (!key) return false;
+    // 重新插入到队尾，上限淘汰时优先丢最久未更新的会话
+    this.muted.delete(key);
+    this.muted.set(key, { reason: String(reason || 'muted'), expireAt: Date.now() + MUTED_TTL_MS });
+    while (this.muted.size > MAX_MUTED_SESSIONS) {
+      this.muted.delete(this.muted.keys().next().value);
+    }
+    return true;
+  }
+
+  isMuted(sessionId) {
+    const key = String(sessionId ?? '');
+    if (!key) return false;
+    const entry = this.muted.get(key);
+    if (!entry) return false;
+    if (entry.expireAt <= Date.now()) {
+      this.muted.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 服务端会话事件：session_transfer 坐席已接入，session_closed 会话已结束。
+   * 事件只是加速通道，缺失时由消息体 serve_status 兜底。
+   */
+  handleSessionEvent(event, data) {
+    if (event !== 'session_transfer' && event !== 'session_closed') return false;
+    const sessionId = String(data?.session_id ?? data?.sessionId ?? '');
+    if (!sessionId) return false;
+    this.stats.sessionEvents += 1;
+    const reason = String(data?.reason ?? '') || (event === 'session_transfer' ? 'agent_accepted' : 'closed');
+    this.mute(sessionId, `${event}:${reason}`);
+    // 会话已结束：清掉轮次状态，迟到的补发不再有依据
+    this.rounds.delete(sessionId);
+    this.logger.info(
+      `会话${event === 'session_transfer' ? '已转人工' : '已关闭'}，Bot 停止回复 session=${maskId(sessionId)} reason=${reason}`,
+    );
+    return true;
   }
 
   isBotStage(msg) {
@@ -211,6 +267,11 @@ export class InboundPipeline {
     if (!this.allowed(msg)) {
       this.stats.filtered += 1;
       return { skipped: 'dmPolicy' };
+    }
+    // WS 会话事件先到而消息体 serve_status 尚未刷新时，仍按静默处理
+    if (this.isMuted(msg.sessionId)) {
+      this.stats.muted += 1;
+      return { skipped: 'muted' };
     }
 
     const rawText = msg.text.trim();
@@ -284,6 +345,12 @@ export class InboundPipeline {
   }
 
   async dispatch(msg, text, deadline, queuedAt) {
+    // 排队期间可能已被坐席接入或会话已关闭：不再调用模型
+    if (this.isMuted(msg.sessionId)) {
+      this.stats.muted += 1;
+      this.logger.info(`会话已转人工或已关闭，跳过排队消息 session=${maskId(msg.sessionId)}`);
+      return;
+    }
     const waited = Date.now() - queuedAt;
     if (deadline - Date.now() < this.cfg.minBudgetMs) {
       this.stats.expired += 1;
@@ -354,9 +421,10 @@ export class InboundPipeline {
     }
 
     try {
-      await this.send(msg.sessionId, finalText, msg.msgId);
-      this.stats.replied += 1;
-      this.logger.info(`已回复访客 session=${maskId(msg.sessionId)} 长度=${finalText.length}`);
+      if (await this.send(msg.sessionId, finalText, msg.msgId)) {
+        this.stats.replied += 1;
+        this.logger.info(`已回复访客 session=${maskId(msg.sessionId)} 长度=${finalText.length}`);
+      }
     } catch (err) {
       this.stats.failed += 1;
       this.logger.error(`回复发送失败 session=${maskId(msg.sessionId)}：${err?.message ?? err}`);
@@ -392,8 +460,9 @@ export class InboundPipeline {
       }
       const finalText = this.composeReply(res.text, knowledge);
       if (!finalText) return;
-      await this.send(msg.sessionId, `补充：${finalText}`, `${msg.msgId}-late`);
-      this.stats.lateReply += 1;
+      if (await this.send(msg.sessionId, `补充：${finalText}`, `${msg.msgId}-late`)) {
+        this.stats.lateReply += 1;
+      }
     };
     run().catch((err) => this.logger.debug(`迟到补发失败：${err?.message ?? err}`));
   }
@@ -446,9 +515,13 @@ export class InboundPipeline {
 
   async transfer(msg, reason) {
     try {
-      await this.api.transferToHuman({ sessionId: msg.sessionId, reason });
+      const data = await this.api.transferToHuman({ sessionId: msg.sessionId, reason });
       this.stats.transferred += 1;
-      this.logger.info(`已转人工 session=${maskId(msg.sessionId)} reason=${reason}`);
+      // 转人工成功后立即静默：WS 事件可能延迟，等待期间的在飞回复不应再发出
+      this.mute(msg.sessionId, `bot_transfer:${reason}`);
+      this.logger.info(
+        `已转人工 session=${maskId(msg.sessionId)} reason=${reason} queue=${JSON.stringify(data?.queue ?? null)}`,
+      );
       return { handled: 'transfer' };
     } catch (err) {
       this.logger.warn(`转人工失败：${err?.message ?? err}`);
@@ -461,7 +534,7 @@ export class InboundPipeline {
 
   async sendFallback(msg, reason) {
     try {
-      await this.send(msg.sessionId, this.cfg.fallbackReply, `${msg.msgId}-fb`);
+      if (!(await this.send(msg.sessionId, this.cfg.fallbackReply, `${msg.msgId}-fb`))) return;
       this.logger.info(`已发兜底 reason=${reason} session=${maskId(msg.sessionId)}`);
     } catch (err) {
       this.stats.failed += 1;
@@ -470,6 +543,11 @@ export class InboundPipeline {
   }
 
   async send(sessionId, text, clientMsgId) {
+    // 转人工 / 会话关闭后不再发送任何 Bot 消息（含分块续发）
+    if (this.isMuted(sessionId)) {
+      this.logger.debug(`会话已转人工或已关闭，丢弃待发送消息 session=${maskId(sessionId)}`);
+      return false;
+    }
     const parts = chunkText(text, 2000);
     let sentChunks = 0;
     let lastErr = null;
@@ -489,5 +567,6 @@ export class InboundPipeline {
       // 任何分块失败（含部分成功）都抛出，让调用方能感知消息不完整
       throw new Error(`消息发送不完整（成功 ${sentChunks}/${parts.length} 分块）：${lastErr?.message ?? lastErr}`);
     }
+    return true;
   }
 }

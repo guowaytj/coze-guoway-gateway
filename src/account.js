@@ -57,6 +57,13 @@ export class Account {
     this.ws.on('message', (payload) => {
       this.pipeline.handle(payload).catch((err) => this.logger.error(`处理入站失败：${err?.message ?? err}`));
     });
+    this.ws.on('session', ({ event, data }) => {
+      try {
+        this.pipeline.handleSessionEvent(event, data);
+      } catch (err) {
+        this.logger.error(`处理会话事件失败：${err?.message ?? err}`);
+      }
+    });
     this.ws.on('blocked', () => {
       this.logger.error('渠道已熔断，需人工介入排查多实例占用');
     });

@@ -288,3 +288,96 @@ test('beginStop 后新消息直接丢弃', async () => {
   assert.equal(result.skipped, 'stopping');
   assert.equal(api.sent.length, 0);
 });
+
+test('会话事件：session_transfer 后消息不再进入模型', async () => {
+  const api = makeApi();
+  let cozeCalls = 0;
+  const { pipeline } = build({
+    api,
+    coze: makeCoze(async () => {
+      cozeCalls += 1;
+      return { text: 'ok', conversationId: 'c' };
+    }),
+  });
+
+  assert.equal(pipeline.handleSessionEvent('session_transfer', { session_id: 's1', reason: 'agent_accepted' }), true);
+  assert.equal(pipeline.stats.sessionEvents, 1);
+
+  const result = await pipeline.handle(msg({ msg_id: 'e1', session_id: 's1', content: '在吗' }));
+  assert.equal(result.skipped, 'muted');
+  assert.equal(cozeCalls, 0);
+  assert.equal(api.sent.length, 0);
+});
+
+test('会话事件：session_closed 只静默本会话，其他会话照常回复', async () => {
+  const api = makeApi();
+  const { pipeline } = build({ api });
+  pipeline.handleSessionEvent('session_closed', { session_id: 's1', reason: 'closed' });
+
+  const blocked = await pipeline.handle(msg({ msg_id: 'c1', session_id: 's1', content: '在吗' }));
+  assert.equal(blocked.skipped, 'muted');
+
+  await pipeline.handle(msg({ msg_id: 'c2', session_id: 's2', content: '在吗' }));
+  assert.ok(await waitFor(() => api.sent.length === 1));
+  assert.equal(api.sent[0].sessionId, 's2');
+});
+
+test('会话事件：未知事件与空 session_id 被忽略', () => {
+  const { pipeline } = build();
+  assert.equal(pipeline.handleSessionEvent('unknown_event', { session_id: 's1' }), false);
+  assert.equal(pipeline.handleSessionEvent('session_transfer', {}), false);
+  assert.equal(pipeline.handleSessionEvent('session_transfer', { sessionId: '' }), false);
+  assert.equal(pipeline.stats.sessionEvents, 0);
+  assert.equal(pipeline.muted.size, 0);
+});
+
+test('静默表：TTL 到期后自动解除', () => {
+  const { pipeline } = build();
+  pipeline.handleSessionEvent('session_closed', { session_id: 's1' });
+  assert.equal(pipeline.isMuted('s1'), true);
+  assert.equal(pipeline.mute('s2', 'bot_transfer:keyword'), true);
+  assert.equal(pipeline.snapshot().mutedSessions, 2);
+
+  pipeline.muted.get('s1').expireAt = Date.now() - 1;
+  assert.equal(pipeline.isMuted('s1'), false);
+  assert.equal(pipeline.muted.size, 1);
+});
+
+test('转人工成功后立即静默，并记录排队态势', async () => {
+  const api = makeApi();
+  api.transferToHuman = async (args) => {
+    api.transfers.push(args);
+    return { session_id: args.sessionId, status: 'transferred', queue: { online_agents: 2, queue_position: 1 } };
+  };
+  const { pipeline } = build({ api });
+
+  const result = await pipeline.handle(msg({ msg_id: 't1', session_id: 's1', content: '我要转人工' }));
+  assert.equal(result.handled, 'transfer');
+  assert.equal(pipeline.isMuted('s1'), true);
+
+  const second = await pipeline.handle(msg({ msg_id: 't2', session_id: 's1', content: '还在吗' }));
+  assert.equal(second.skipped, 'muted');
+  assert.equal(api.sent.length, 0);
+});
+
+test('排队期间被静默：在飞任务与排队任务都不再发送', async () => {
+  const api = makeApi();
+  let release;
+  const late = new Promise((resolve) => {
+    release = resolve;
+  });
+  const { pipeline } = build({
+    api,
+    coze: makeCoze(() => late.then(() => ({ text: '迟到的答案', conversationId: 'c' }))),
+  });
+
+  await pipeline.handle(msg({ msg_id: 'q1', session_id: 's1', content: '问题一' }));
+  await pipeline.handle(msg({ msg_id: 'q2', session_id: 's1', content: '问题二' }));
+
+  pipeline.handleSessionEvent('session_transfer', { session_id: 's1' });
+  release({ text: '迟到的答案', conversationId: 'c' });
+
+  await waitFor(() => pipeline.queued.size === 0, 2000);
+  assert.equal(api.sent.length, 0);
+  assert.ok(pipeline.stats.muted >= 1);
+});

@@ -38,7 +38,7 @@ export class GuowayWs extends EventEmitter {
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
     this.halfOpenTimer = null; // BUG-5: 半开连接检测定时器
-    this.stats = { received: 0, reconnects: 0, kicks: 0 };
+    this.stats = { received: 0, reconnects: 0, kicks: 0, sessionEvents: 0 };
   }
 
   buildUrl(token) {
@@ -152,6 +152,12 @@ export class GuowayWs extends EventEmitter {
     }
 
     const event = parsed?.event ?? parsed?.type;
+    // 坐席接入 / 会话关闭：交给流水线立即静默该会话，不等下一条消息的 serve_status
+    if (event === 'session_transfer' || event === 'session_closed') {
+      this.stats.sessionEvents += 1;
+      this.emit('session', { event, data: parsed?.data ?? {} });
+      return;
+    }
     if (event === 'bot_message_receive' || event === 'message' || parsed?.msg_id) {
       this.stats.received += 1;
       this.emit('message', parsed);
