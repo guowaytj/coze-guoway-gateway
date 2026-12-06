@@ -1,0 +1,36 @@
+name: Sync from Gitee
+
+# Gitee is the source of truth. This workflow periodically mirrors
+# Gitee's `main` branch into this repository's `main` branch.
+on:
+  schedule:
+    # Every 2 hours (UTC). GitHub may delay scheduled runs at peak times,
+    # and disables the schedule after 60 days without repository activity.
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-from-gitee
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mirror Gitee main into main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY#*/}"
+          git init -q work && cd work
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git remote add gitee "https://gitee.com/templi/${repo}.git"
+          git fetch -q gitee main
+          echo "gitee main -> $(git rev-parse refs/remotes/gitee/main)"
+          # Fails with non-fast-forward if main and Gitee main have diverged,
+          # which is intentional: this workflow never rewrites history.
+          git push origin refs/remotes/gitee/main:refs/heads/main
